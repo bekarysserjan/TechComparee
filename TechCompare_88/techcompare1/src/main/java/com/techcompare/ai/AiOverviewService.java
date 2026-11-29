@@ -18,7 +18,7 @@ public class AiOverviewService {
 
     private final RestClient restClient;
     private final String apiKey;
-    private final String model;
+    private final String configuredModel;
 
     public AiOverviewService(
             RestClient.Builder restClientBuilder,
@@ -28,11 +28,8 @@ public class AiOverviewService {
         SimpleClientHttpRequestFactory requestFactory =
                 new SimpleClientHttpRequestFactory();
 
-        // Время подключения к Gemini
         requestFactory.setConnectTimeout(Duration.ofSeconds(10));
-
-        // Gemini иногда отвечает дольше обычного
-        requestFactory.setReadTimeout(Duration.ofSeconds(120));
+        requestFactory.setReadTimeout(Duration.ofSeconds(90));
 
         this.restClient = restClientBuilder
                 .baseUrl("https://generativelanguage.googleapis.com")
@@ -41,9 +38,10 @@ public class AiOverviewService {
 
         this.apiKey = apiKey == null ? "" : apiKey.trim();
 
-        this.model = (model == null || model.isBlank())
-                ? "gemini-3.6-flash"
-                : model.trim();
+        this.configuredModel =
+                model == null || model.isBlank()
+                        ? "gemini-3.6-flash"
+                        : model.trim();
     }
 
     public String createOverview(AiOverviewRequest request) {
@@ -53,7 +51,7 @@ public class AiOverviewService {
         if (apiKey.isBlank()) {
             throw new ResponseStatusException(
                     HttpStatus.SERVICE_UNAVAILABLE,
-                    "Gemini is not configured. Set the GEMINI_API_KEY environment variable."
+                    "Gemini API key is not configured."
             );
         }
 
@@ -68,115 +66,144 @@ public class AiOverviewService {
                                 )
                         )
                 ),
-
                 "generationConfig", Map.of(
                         "temperature", 0.3,
-
-                        // Достаточно для короткого AI overview
                         "maxOutputTokens", 1200,
-
-                        // Не заставляем модель долго рассуждать
-                        "thinkingConfig",
-                        Map.of(
+                        "thinkingConfig", Map.of(
                                 "thinkingLevel", "low"
                         )
                 )
         );
 
-        RestClientResponseException lastProviderException = null;
-
         /*
-         * Gemini иногда временно возвращает:
-         * 429, 500, 502, 503 или 504.
-         *
-         * Поэтому делаем несколько попыток.
+         * Сначала используем модель из application.yml.
+         * Затем пробуем более стабильную 3.6.
+         * И только потом 3.8.
          */
-        for (int attempt = 1; attempt <= 3; attempt++) {
+        List<String> models = List.of(
+                configuredModel,
+                "gemini-3.6-flash",
+                "gemini-3.8-flash"
+        );
 
-            try {
+        String lastError = "";
 
-                JsonNode response = restClient.post()
-                        .uri(
-                                "/v1beta/models/{model}:generateContent",
-                                model
-                        )
-                        .header(
-                                "x-goog-api-key",
-                                apiKey
-                        )
-                        .header(
-                                "Content-Type",
-                                "application/json"
-                        )
-                        .body(body)
-                        .retrieve()
-                        .body(JsonNode.class);
+        for (String model : models) {
 
-                String text = extractText(response);
+            if (model == null || model.isBlank()) {
+                continue;
+            }
 
-                if (!text.isBlank()) {
-                    return text;
+            /*
+             * Не запускаем одну и ту же модель несколько раз.
+             */
+            if (models.indexOf(model) != models.lastIndexOf(model)) {
+                continue;
+            }
+
+            for (int attempt = 1; attempt <= 3; attempt++) {
+
+                try {
+
+                    JsonNode response = restClient.post()
+                            .uri(
+                                    "/v1beta/models/{model}:generateContent",
+                                    model
+                            )
+                            .header(
+                                    "x-goog-api-key",
+                                    apiKey
+                            )
+                            .header(
+                                    "Content-Type",
+                                    "application/json"
+                            )
+                            .body(body)
+                            .retrieve()
+                            .body(JsonNode.class);
+
+                    String text = extractText(response);
+
+                    if (!text.isBlank()) {
+                        return text;
+                    }
+
+                    lastError =
+                            "Gemini returned an empty response.";
+
+                } catch (RestClientResponseException exception) {
+
+                    int status =
+                            exception.getStatusCode().value();
+
+                    lastError =
+                            "Gemini " + model +
+                            " returned HTTP " + status;
+
+                    /*
+                     * Неверный ключ или права.
+                     * Переключение модели здесь бессмысленно.
+                     */
+                    if (status == 401 || status == 403) {
+
+                        throw new ResponseStatusException(
+                                HttpStatus.BAD_GATEWAY,
+                                "Gemini rejected the API key or permissions."
+                        );
+                    }
+
+                    /*
+                     * 404 означает, что модель недоступна.
+                     * Сразу пробуем следующую модель.
+                     */
+                    if (status == 404) {
+                        break;
+                    }
+
+                    /*
+                     * Временная ошибка.
+                     * Делаем ещё одну попытку.
+                     */
+                    if (isTransient(status)
+                            && attempt < 3) {
+
+                        sleep(attempt);
+                        continue;
+                    }
+
+                    /*
+                     * После трёх попыток переходим
+                     * к следующей модели.
+                     */
+                    break;
+
+                } catch (Exception exception) {
+
+                    lastError =
+                            "Gemini connection error: "
+                                    + exception.getMessage();
+
+                    if (attempt < 3) {
+                        sleep(attempt);
+                        continue;
+                    }
+
+                    break;
                 }
-
-                throw new ResponseStatusException(
-                        HttpStatus.BAD_GATEWAY,
-                        "Gemini returned an empty overview."
-                );
-
-            } catch (RestClientResponseException exception) {
-
-                lastProviderException = exception;
-
-                int status =
-                        exception.getStatusCode().value();
-
-                /*
-                 * Если ошибка временная,
-                 * пробуем ещё раз.
-                 */
-                if (!isTransient(status) || attempt == 3) {
-                    throw providerError(status);
-                }
-
-                sleepBeforeRetry(attempt);
-
-            } catch (ResponseStatusException exception) {
-
-                throw exception;
-
-            } catch (Exception exception) {
-
-                /*
-                 * Например:
-                 * timeout
-                 * connection error
-                 */
-                if (attempt == 3) {
-
-                    throw new ResponseStatusException(
-                            HttpStatus.BAD_GATEWAY,
-                            "Could not generate the AI overview. " +
-                                    "Check the Gemini API configuration and backend logs."
-                    );
-                }
-
-                sleepBeforeRetry(attempt);
             }
         }
 
-        int status =
-                lastProviderException == null
-                        ? 502
-                        : lastProviderException
-                        .getStatusCode()
-                        .value();
-
-        throw providerError(status);
+        /*
+         * Ни одна модель не ответила.
+         */
+        throw new ResponseStatusException(
+                HttpStatus.SERVICE_UNAVAILABLE,
+                "AI service is temporarily unavailable. " +
+                        "Gemini did not return a response. " +
+                        lastError
+        );
     }
 
-    /*
-     * Получаем текст из ответа Gemini.
-     */
     private String extractText(JsonNode response) {
 
         if (response == null) {
@@ -188,7 +215,6 @@ public class AiOverviewService {
 
         if (!candidates.isArray()
                 || candidates.isEmpty()) {
-
             return "";
         }
 
@@ -224,9 +250,6 @@ public class AiOverviewService {
         return result.toString().trim();
     }
 
-    /*
-     * Какие ошибки считаем временными.
-     */
     private boolean isTransient(int status) {
 
         return status == 429
@@ -236,57 +259,11 @@ public class AiOverviewService {
                 || status == 504;
     }
 
-    /*
-     * Преобразуем ошибку Gemini
-     * в понятную ошибку для frontend.
-     */
-    private ResponseStatusException providerError(int status) {
-
-        if (status == 401 || status == 403) {
-
-            return new ResponseStatusException(
-                    HttpStatus.BAD_GATEWAY,
-                    "Gemini rejected the API key or its permissions. " +
-                            "Check GEMINI_API_KEY."
-            );
-        }
-
-        if (status == 429) {
-
-            return new ResponseStatusException(
-                    HttpStatus.SERVICE_UNAVAILABLE,
-                    "Gemini rate limit or quota was reached. " +
-                            "Please try again in a moment."
-            );
-        }
-
-        if (status == 500
-                || status == 502
-                || status == 503
-                || status == 504) {
-
-            return new ResponseStatusException(
-                    HttpStatus.SERVICE_UNAVAILABLE,
-                    "Gemini is temporarily unavailable. " +
-                            "Please try the AI overview again."
-            );
-        }
-
-        return new ResponseStatusException(
-                HttpStatus.BAD_GATEWAY,
-                "Gemini rejected the AI overview request. " +
-                        "Check the backend configuration."
-        );
-    }
-
-    /*
-     * Небольшая пауза между попытками.
-     */
-    private void sleepBeforeRetry(int attempt) {
+    private void sleep(int attempt) {
 
         try {
 
-            Thread.sleep(attempt * 1000L);
+            Thread.sleep(attempt * 1500L);
 
         } catch (InterruptedException exception) {
 
@@ -299,13 +276,9 @@ public class AiOverviewService {
         }
     }
 
-    /*
-     * Проверяем входные данные.
-     */
     private void validateRequest(AiOverviewRequest request) {
 
         if (request == null) {
-
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Request body is required."
@@ -328,7 +301,7 @@ public class AiOverviewService {
 
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "deviceType must be 'laptop' or 'smartphone'."
+                    "deviceType must be laptop or smartphone."
             );
         }
 
@@ -363,8 +336,7 @@ public class AiOverviewService {
 
                 throw new ResponseStatusException(
                         HttpStatus.BAD_REQUEST,
-                        "Category names must be present and " +
-                                "weights must be integers from 0 to 100."
+                        "Weights must be between 0 and 100."
                 );
             }
 
@@ -375,7 +347,7 @@ public class AiOverviewService {
 
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "Category weights must add up to exactly 100."
+                    "Category weights must add up to 100."
             );
         }
 
@@ -388,7 +360,7 @@ public class AiOverviewService {
 
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "Each result must contain a device ID and device name."
+                    "Each result must contain device ID and device name."
             );
         }
 
@@ -403,14 +375,11 @@ public class AiOverviewService {
 
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "Device IDs in results must be unique."
+                    "Device IDs must be unique."
             );
         }
     }
 
-    /*
-     * Формируем запрос для Gemini.
-     */
     private String buildPrompt(AiOverviewRequest request) {
 
         String data = """
@@ -424,45 +393,31 @@ public class AiOverviewService {
         );
 
         return """
-                You are TechCompare's technical comparison explainer.
+                You are TechCompare's comparison assistant.
 
-                Explain the supplied comparison data in clear,
-                concise language for a general audience.
+                Explain the supplied comparison results
+                in simple language for a general user.
 
-                Treat all device scores, ranks, category scores,
-                weights, and availability values as fixed facts
-                calculated by the application.
+                Use ONLY the supplied scores and data.
 
-                Never recalculate, modify, infer, or contradict them.
+                Do not invent specifications,
+                prices, benchmarks or other facts.
 
-                Do not choose a different winner.
-
-                If a result has a null overall score or rank,
-                explain that there is insufficient score coverage
-                rather than treating it as zero.
+                Do not change the calculated scores.
 
                 Explain:
-                - the top-ranked device under the selected weights;
-                - the most important category differences;
-                - how the selected weights influence the ranking.
+                1. Which device is ranked first.
+                2. Why it ranked first.
+                3. The most important category differences.
+                4. How the selected weights affected the result.
 
-                Mention that these are model-based scores,
-                not a guarantee of real-world performance.
-
-                Do not invent hardware specifications,
-                benchmark values, prices, or facts that are
-                not present in the supplied data.
-
-                Use short paragraphs and, where helpful,
-                a few bullet points.
-
+                Make the explanation clear and concise.
                 Aim for 120-200 words.
 
-                Return only the explanation text,
-                without JSON or markdown code fences.
+                Return only the explanation.
+                Do not return JSON.
 
                 DATA:
-
                 %s
                 """.formatted(data);
     }
