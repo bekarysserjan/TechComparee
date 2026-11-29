@@ -24,6 +24,10 @@ app:
   gemini:
     api-key: ${GEMINI_API_KEY:}
     model: ${GEMINI_MODEL:gemini-3.6-flash}
+
+  openai:
+    api-key: ${OPENAI_API_KEY:}
+    model: ${OPENAI_MODEL:gpt-6.2-sol}
   # Change these credentials / set environment variables before deployment.
   admin:
     username: ${ADMIN_USERNAME:admin}
