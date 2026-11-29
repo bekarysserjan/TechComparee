@@ -3,10 +3,13 @@ package com.techcompare.ai;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -22,17 +25,23 @@ public class AiOverviewService {
             @Value("${app.gemini.api-key:}") String apiKey,
             @Value("${app.gemini.model:gemini-3.8-flash}") String model
     ) {
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(Duration.ofSeconds(10));
+        // Gemini 3.8 Flash can take noticeably longer when its reasoning is enabled.
+        requestFactory.setReadTimeout(Duration.ofSeconds(180));
+
         this.restClient = restClientBuilder
                 .baseUrl("https://generativelanguage.googleapis.com")
+                .requestFactory(requestFactory)
                 .build();
-        this.apiKey = apiKey;
-        this.model = model;
+        this.apiKey = apiKey == null ? "" : apiKey.trim();
+        this.model = (model == null || model.isBlank()) ? "gemini-3.8-flash" : model.trim();
     }
 
     public String createOverview(AiOverviewRequest request) {
         validateRequest(request);
 
-        if (apiKey == null || apiKey.isBlank()) {
+        if (apiKey.isBlank()) {
             throw new ResponseStatusException(
                     HttpStatus.SERVICE_UNAVAILABLE,
                     "Gemini is not configured. Set the GEMINI_API_KEY environment variable."
@@ -47,38 +56,123 @@ public class AiOverviewService {
                 ),
                 "generationConfig", Map.of(
                         "temperature", 0.3,
-                        "maxOutputTokens", 700
+                        // 1200 is large enough for the requested 120-200 word answer.
+                        // For Gemini 3.8 Flash this limit also covers reasoning tokens.
+                        "maxOutputTokens", 1200,
+                        // Keep the AI overview fast. The comparison itself is already calculated by the backend.
+                        "thinkingConfig", Map.of("thinkingLevel", "low")
                 )
         );
 
-        try {
-            JsonNode response = restClient.post()
-                    .uri("/v1beta/models/{model}:generateContent", model)
-                    .header("x-goog-api-key", apiKey)
-                    .body(body)
-                    .retrieve()
-                    .body(JsonNode.class);
+        RestClientResponseException lastProviderException = null;
 
-            JsonNode textNode = response == null
-                    ? null
-                    : response.path("candidates").path(0)
-                              .path("content").path("parts").path(0).path("text");
+        // Gemini can temporarily return 429/5xx. Retry a couple of times instead of
+        // immediately turning a transient provider problem into a permanent 502.
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                JsonNode response = restClient.post()
+                        .uri("/v1beta/models/{model}:generateContent", model)
+                        .header("x-goog-api-key", apiKey)
+                        .header("Content-Type", "application/json")
+                        .body(body)
+                        .retrieve()
+                        .body(JsonNode.class);
 
-            if (textNode == null || textNode.isMissingNode() || textNode.asText().isBlank()) {
+                String text = extractText(response);
+                if (!text.isBlank()) {
+                    return text;
+                }
+
                 throw new ResponseStatusException(
                         HttpStatus.BAD_GATEWAY,
                         "Gemini returned an empty overview."
                 );
-            }
+            } catch (RestClientResponseException exception) {
+                lastProviderException = exception;
+                int status = exception.getStatusCode().value();
 
-            return textNode.asText().trim();
-        } catch (ResponseStatusException exception) {
-            throw exception;
-        } catch (Exception exception) {
-            // Do not return API keys, request headers, or raw provider errors to the client.
-            throw new ResponseStatusException(
+                if (!isTransient(status) || attempt == 3) {
+                    throw providerError(status);
+                }
+
+                sleepBeforeRetry(attempt);
+            } catch (ResponseStatusException exception) {
+                throw exception;
+            } catch (Exception exception) {
+                // Connection/read timeout can happen when the Gemini service is busy.
+                if (attempt == 3) {
+                    throw new ResponseStatusException(
+                            HttpStatus.BAD_GATEWAY,
+                            "Could not generate the AI overview. Check the Gemini API configuration and backend logs."
+                    );
+                }
+                sleepBeforeRetry(attempt);
+            }
+        }
+
+        int status = lastProviderException == null
+                ? 502
+                : lastProviderException.getStatusCode().value();
+        throw providerError(status);
+    }
+
+    private String extractText(JsonNode response) {
+        if (response == null) return "";
+
+        JsonNode candidates = response.path("candidates");
+        if (!candidates.isArray() || candidates.isEmpty()) return "";
+
+        JsonNode parts = candidates.path(0).path("content").path("parts");
+        if (!parts.isArray()) return "";
+
+        StringBuilder result = new StringBuilder();
+        for (JsonNode part : parts) {
+            JsonNode text = part.get("text");
+            if (text != null && !text.asText().isBlank()) {
+                if (!result.isEmpty()) result.append("\n");
+                result.append(text.asText());
+            }
+        }
+        return result.toString().trim();
+    }
+
+    private boolean isTransient(int status) {
+        return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+    }
+
+    private ResponseStatusException providerError(int status) {
+        if (status == 401 || status == 403) {
+            return new ResponseStatusException(
                     HttpStatus.BAD_GATEWAY,
-                    "Could not generate the AI overview. Check the Gemini model and API configuration."
+                    "Gemini rejected the API key or its permissions. Check GEMINI_API_KEY."
+            );
+        }
+        if (status == 429) {
+            return new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "Gemini rate limit or quota was reached. Please try again in a moment."
+            );
+        }
+        if (status == 500 || status == 502 || status == 503 || status == 504) {
+            return new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "Gemini is temporarily unavailable. Please try the AI overview again."
+            );
+        }
+        return new ResponseStatusException(
+                HttpStatus.BAD_GATEWAY,
+                "Gemini rejected the AI overview request. Check the backend configuration."
+        );
+    }
+
+    private void sleepBeforeRetry(int attempt) {
+        try {
+            Thread.sleep(attempt * 1000L);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new ResponseStatusException(
+                    HttpStatus.SERVICE_UNAVAILABLE,
+                    "AI request was interrupted."
             );
         }
     }
