@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import "./style.css";
-
+//основные консты
 const API = "/api/v1";
 const BACKEND_ORIGIN = "http://localhost:8080";
 
@@ -119,14 +119,14 @@ function getImageUrl(url) {
   if (/^(https?:|data:|blob:)/i.test(url)) return url;
   return `${BACKEND_ORIGIN}${url.startsWith("/") ? "" : "/"}${url}`;
 }
-
+//обработка значений характеристик
 function value(device, key) {
   const val = device[key];
   if (val === true) return "Yes";
   if (val === false) return "No";
   return val ?? "—";
 }
-
+//отображение изображения
 function DeviceImage({ device, type, className = "" }) {
   const [broken, setBroken] = useState(false);
   const imageUrl = getImageUrl(device.imageUrl);
@@ -148,7 +148,7 @@ function DeviceImage({ device, type, className = "" }) {
     </div>
   );
 }
-
+//карточка устройства в поисковых подсказках
 function DeviceSuggestion({ device, type, selected, onSelect }) {
   const isSmartphone = type === "smartphones";
 
@@ -200,7 +200,7 @@ function DeviceSuggestion({ device, type, selected, onSelect }) {
     </button>
   );
 }
-
+//графика сравнения
 function SpiderChart({ results, category }) {
   /*
    * Radar chart has two deliberately different modes.
@@ -256,7 +256,7 @@ function SpiderChart({ results, category }) {
   };
 
   const axes = getMetricAxes();
-
+//получает оценки устройств  
   const getScore = (item, axis) => {
     if (axis.kind === "category") {
       return item.categoryScores?.[axis.key];
@@ -271,7 +271,7 @@ function SpiderChart({ results, category }) {
     );
     return metric?.score;
   };
-
+//геометрия
   const angle = (index) =>
     -Math.PI / 2 + (index * Math.PI * 2) / axes.length;
 
@@ -315,7 +315,7 @@ function SpiderChart({ results, category }) {
       </div>
     );
   }
-
+//сетка, оси, многоугольники
   return (
     <div className="spider-chart-wrap">
       <div className="spider-chart-box">
@@ -432,7 +432,7 @@ function SpiderChart({ results, category }) {
     </div>
   );
 }
-
+//горизонтальная диаграмма
 function ScoreChart({ results, category }) {
   const max = Math.max(
     100,
@@ -473,7 +473,7 @@ function ScoreChart({ results, category }) {
     </div>
   );
 }
-
+//основные переменные
 function App() {
   const [type, setType] = useState("smartphones");
   const [devices, setDevices] = useState([]);
@@ -532,7 +532,7 @@ function App() {
   // устройства с этой буквой в начале поднимаются наверх.
   // Специальная команда "All" показывает весь каталог без ограничения в 8 строк.
   const isShowAll = query.trim().toLocaleLowerCase() === "all";
-
+//поиск и соортировка
   const filtered = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
     if (!term) return [];
@@ -588,11 +588,11 @@ function App() {
     handleScroll();
     return () => window.removeEventListener("scroll", handleScroll);
   }, []);
-
+// получение выбранных устроиств
   const selectedDevices = devices.filter((device) =>
     selected.includes(Number(device.id))
   );
-
+//добавление и удаление устроиств
   function toggleDevice(rawId) {
     const id = Number(rawId);
 
@@ -660,7 +660,7 @@ function App() {
       setAiLoading(false);
     }
   }
-
+//начало сравнения и подготовка процентов
   async function compare(withAi = true) {
     if (selected.length < 2) return;
 
@@ -693,7 +693,7 @@ function App() {
         CATEGORIES.map((category, index) => [category, normalized[index]])
       );
       const deviceIds = selected.map(Number);
-
+//отправка данных в бекенд
       if (
         deviceIds.some((id) => !Number.isInteger(id)) ||
         new Set(deviceIds).size !== deviceIds.length
@@ -737,7 +737,7 @@ function App() {
 
     return () => window.clearTimeout(timer);
   }, [weights]);
-
+//конфети
   function launchConfetti() {
     const colors = ["#f97316", "#60a5fa", "#22c55e", "#a855f7", "#f43f5e"];
     const pieces = Array.from({ length: 100 }, (_, index) => ({
@@ -795,7 +795,7 @@ function App() {
         : results,
     [results, weights, activeCategory]
   );
-
+//ОСНОВНАЯ СТРУКТУРА И ВЕРХНЯЯ ПАНЕЛЬ
   return (
     <div className="app-shell">
       {winnerAnnouncement && (
